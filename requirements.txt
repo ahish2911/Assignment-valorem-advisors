@@ -1,0 +1,5 @@
+pymupdf
+flask
+python-dotenv
+google-genai
+playwright
