@@ -11,13 +11,12 @@ How to run:
 Steps in this file:
     1. Read the PDF with PyMuPDF (text + tables)
     2. Cut it into chunks (tables are never cut in the middle)
-    3. Find the best chunks for a question (BM25 keyword search)
+    3. Let the AI choose what to read (no keyword search)
     4. Ask the AI (OpenAI / Gemini / Anthropic - chosen in .env)
     5. Check the AI's quotes. If they are not real, say "not found"
     6. Show everything on a web page (Flask)
 """
 import json
-import math
 import os
 import re
 
@@ -396,54 +395,43 @@ def build_chunks(pieces):
 
 
 # ----------------------------------------------------------------------
-# STEP 3: FIND THE BEST CHUNKS (BM25 keyword search)
+# STEP 3: DECIDE WHAT THE AI READS (no keyword search - the AI decides)
+#   Small report  -> send the whole extracted report to the AI.
+#   Big report    -> first send the AI a short outline (one line per chunk) and let it
+#                    pick the chunks it needs, then send only those chunks.
 # ----------------------------------------------------------------------
 
-STOP_WORDS = ["the", "a", "an", "of", "in", "and", "to", "for", "is", "was", "what",
-              "were", "are", "on", "by", "at", "as", "with", "from", "how", "much", "did", "does"]
+ROUTER_PROMPT = """You help find information in an annual report.
+You get an OUTLINE of the report: one line per chunk (id | page | type | section | start of text)
+and a QUESTION. Choose the chunks most likely to contain the answer (up to 10).
+Prefer table chunks when the question asks for figures. Include the chunks that hold the
+column headers (periods, units) if they are needed to read the figures.
+Reply with JSON only: {"ids": ["S3", "S10"]}"""
 
 
-def tokenize(text):
-    text = text.lower().replace(",", "")
-    words = re.findall(r"[a-z0-9]+", text)
-    return [w for w in words if w not in STOP_WORDS]
+def label_chunks(chunks):
+    """Give every chunk a label: S1, S2, S3 ..."""
+    labeled = {}
+    for i, chunk in enumerate(chunks):
+        labeled["S" + str(i + 1)] = chunk
+    return labeled
 
 
-def build_index(chunks):
-    docs = []          # word counts for each chunk
-    lengths = []
-    doc_freq = {}      # in how many chunks does each word appear?
-    for chunk in chunks:
-        words = tokenize(chunk["section"] + " " + chunk_text(chunk))
-        counts = {}
-        for w in words:
-            counts[w] = counts.get(w, 0) + 1
-        docs.append(counts)
-        lengths.append(len(words))
-        for w in counts:
-            doc_freq[w] = doc_freq.get(w, 0) + 1
-    average = sum(lengths) / len(lengths) if len(lengths) > 0 else 1
-    return {"docs": docs, "lengths": lengths, "avg": average, "df": doc_freq}
+def pick_chunks_with_ai(question, labeled):
+    outline = ""
+    for label, chunk in labeled.items():
+        preview = chunk_text(chunk)[:120].replace("\n", " ")
+        outline += label + " | page " + page_label(chunk) + " | " + chunk["kind"] + " | "
+        outline += chunk["section"] + " | " + preview + "\n"
 
+    reply = call_llm(ROUTER_PROMPT, "OUTLINE:\n" + outline + "\nQUESTION: " + question)
+    ids = read_json(reply).get("ids", [])
 
-def search(chunks, index, question, top_k):
-    k1 = 1.5
-    b = 0.75
-    total = len(chunks)
-    scores = []
-    for i in range(total):
-        score = 0.0
-        for word in tokenize(question):
-            if word in index["docs"][i]:
-                n = index["df"][word]
-                idf = math.log(1 + (total - n + 0.5) / (n + 0.5))
-                f = index["docs"][i][word]
-                length_part = 1 - b + b * index["lengths"][i] / index["avg"]
-                score += idf * f * (k1 + 1) / (f + k1 * length_part)
-        if score > 0:
-            scores.append((score, i))
-    scores.sort(reverse=True)
-    return [chunks[i] for score, i in scores[:top_k]]
+    picked = {}
+    for label in labeled:            # keep the original report order
+        if label in ids:
+            picked[label] = labeled[label]
+    return picked
 
 
 # ----------------------------------------------------------------------
@@ -547,18 +535,26 @@ def not_found(note=""):
 
 
 def answer_question(question):
-    hits = search(STATE["chunks"], STATE["index"], question, int(os.getenv("TOP_K", 8)))
-    if len(hits) == 0:
-        return not_found("No relevant passages were found.")
+    labeled = label_chunks(STATE["chunks"])
 
-    # label the chunks S1, S2, S3 ...
-    sources = {}
+    total_chars = 0
+    for chunk in STATE["chunks"]:
+        total_chars += len(chunk_text(chunk))
+
+    if total_chars <= int(os.getenv("FULL_DOC_CHARS", 400000)):
+        sources = labeled                                  # small report: AI reads everything
+    else:
+        sources = pick_chunks_with_ai(question, labeled)   # big report: AI picks the chunks
+    if len(sources) == 0:
+        return not_found("The AI could not find a relevant part of the report.")
+
+    pages = []
     context = ""
-    for i, chunk in enumerate(hits):
-        label = "S" + str(i + 1)
-        sources[label] = chunk
+    for label, chunk in sources.items():
         context += "[" + label + "] Section: " + chunk["section"] + " | Page(s): " + page_label(chunk)
         context += " | Type: " + chunk["kind"] + "\n" + chunk_text(chunk) + "\n\n"
+        pages += chunk_pages(chunk)
+    print("Question:", question, "| chunks sent:", len(sources), "| pages:", sorted(set(pages))[:30])
 
     reply = call_llm(SYSTEM_PROMPT, "SOURCES:\n" + context + "\nQUESTION: " + question)
     try:
@@ -714,7 +710,7 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024   # allow PDFs up to 200 MB
 os.makedirs("uploads", exist_ok=True)
 
-STATE = {"chunks": [], "index": None, "doc": ""}
+STATE = {"chunks": [], "doc": ""}
 
 
 @app.route("/")
@@ -738,7 +734,6 @@ def upload():
         return jsonify(error="No text found in this PDF (it may be a scanned image)."), 400
 
     STATE["chunks"] = chunks
-    STATE["index"] = build_index(chunks)
     STATE["doc"] = file.filename
 
     table_count = 0
@@ -756,7 +751,7 @@ def ask():
     question = data.get("question", "").strip()
     if question == "":
         return jsonify(error="Please type a question."), 400
-    if STATE["index"] is None:
+    if len(STATE["chunks"]) == 0:
         return jsonify(error="Upload an annual report first."), 400
     try:
         return jsonify(answer_question(question))
